@@ -936,7 +936,11 @@ describe("BlueBubbles webhook monitor", () => {
         const account = createMockAccount({ coalesceSameSenderDms: true });
         const target = {
           account,
-          config: {},
+          // Pin an explicit short debounce window so these tests stay
+          // decoupled from the coalesce-flag default (2500 ms). The
+          // "widens the default debounce window" test intentionally omits
+          // this override to exercise the new default.
+          config: { messages: { inbound: { byChannel: { bluebubbles: 500 } } } },
           runtime: { log: vi.fn(), error: vi.fn() },
           core,
           path: "/bluebubbles-webhook",
@@ -1046,7 +1050,11 @@ describe("BlueBubbles webhook monitor", () => {
         const account = createMockAccount({ coalesceSameSenderDms: true });
         const target = {
           account,
-          config: {},
+          // Pin an explicit short debounce window so these tests stay
+          // decoupled from the coalesce-flag default (2500 ms). The
+          // "widens the default debounce window" test intentionally omits
+          // this override to exercise the new default.
+          config: { messages: { inbound: { byChannel: { bluebubbles: 500 } } } },
           runtime: { log: vi.fn(), error: vi.fn() },
           core,
           path: "/bluebubbles-webhook",
@@ -1100,7 +1108,11 @@ describe("BlueBubbles webhook monitor", () => {
         const account = createMockAccount({ coalesceSameSenderDms: true });
         const target = {
           account,
-          config: {},
+          // Pin an explicit short debounce window so these tests stay
+          // decoupled from the coalesce-flag default (2500 ms). The
+          // "widens the default debounce window" test intentionally omits
+          // this override to exercise the new default.
+          config: { messages: { inbound: { byChannel: { bluebubbles: 500 } } } },
           runtime: { log: vi.fn(), error: vi.fn() },
           core,
           path: "/bluebubbles-webhook",
@@ -1136,6 +1148,286 @@ describe("BlueBubbles webhook monitor", () => {
         expect(processMessage).toHaveBeenCalledTimes(2);
       } finally {
         vi.useRealTimers();
+      }
+    });
+
+    it("debounces DM control commands when coalesceSameSenderDms is on so a split-send URL can join the bucket", async () => {
+      vi.useFakeTimers();
+      try {
+        const core = createMockRuntime();
+        installTimingAwareInboundDebouncer(core);
+        const processMessage = vi.fn().mockResolvedValue(undefined);
+        const registry = createBlueBubblesDebounceRegistry({ processMessage });
+        const account = createMockAccount({ coalesceSameSenderDms: true });
+        const target = {
+          account,
+          // Pin an explicit short debounce window so these tests stay
+          // decoupled from the coalesce-flag default (2500 ms). The
+          // "widens the default debounce window" test intentionally omits
+          // this override to exercise the new default.
+          config: { messages: { inbound: { byChannel: { bluebubbles: 500 } } } },
+          runtime: { log: vi.fn(), error: vi.fn() },
+          core,
+          path: "/bluebubbles-webhook",
+        };
+        const debouncer = registry.getOrCreateDebouncer(target);
+
+        const chatGuid = "iMessage;-;+15551234567";
+        // Simulate a registered skill alias ("Dump") — normally this would
+        // flush immediately and miss its split-send URL. The coalesce flag
+        // must override that short-circuit for DMs specifically.
+        mockHasControlCommand.mockReturnValue(true);
+
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid,
+            text: "Dump",
+            messageId: "cmd-msg-1",
+          }),
+          target,
+        });
+
+        // Apple/BlueBubbles delivers the URL ~750 ms later — well inside a
+        // reasonable coalesce window.
+        await vi.advanceTimersByTimeAsync(300);
+        expect(processMessage).not.toHaveBeenCalled();
+
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid,
+            text: "https://example.com/article",
+            messageId: "cmd-msg-2",
+          }),
+          target,
+        });
+
+        await vi.advanceTimersByTimeAsync(600);
+
+        expect(processMessage).toHaveBeenCalledTimes(1);
+        expect(processMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            text: "Dump https://example.com/article",
+            coalescedMessageIds: ["cmd-msg-1", "cmd-msg-2"],
+          }),
+          target,
+        );
+      } finally {
+        vi.useRealTimers();
+        mockHasControlCommand.mockReturnValue(false);
+      }
+    });
+
+    it("coalesces an orphan URL-balloon with a preceding DM control command (Apple split-send)", async () => {
+      vi.useFakeTimers();
+      try {
+        const core = createMockRuntime();
+        installTimingAwareInboundDebouncer(core);
+        const processMessage = vi.fn().mockResolvedValue(undefined);
+        const registry = createBlueBubblesDebounceRegistry({ processMessage });
+        const account = createMockAccount({ coalesceSameSenderDms: true });
+        const target = {
+          account,
+          // Pin an explicit short debounce window so these tests stay
+          // decoupled from the coalesce-flag default (2500 ms). The
+          // "widens the default debounce window" test intentionally omits
+          // this override to exercise the new default.
+          config: { messages: { inbound: { byChannel: { bluebubbles: 500 } } } },
+          runtime: { log: vi.fn(), error: vi.fn() },
+          core,
+          path: "/bluebubbles-webhook",
+        };
+        const debouncer = registry.getOrCreateDebouncer(target);
+
+        const chatGuid = "iMessage;-;+15551234567";
+        mockHasControlCommand.mockReturnValue(true);
+
+        // Matches the live trace from BB server:
+        //   20:45:13.232  New Message "Dump"
+        //   20:45:14.274  New Message "https://..."; Attachments: 3
+        // The second webhook arrives with balloonBundleId set (URL-preview
+        // balloon) but no associatedMessageGuid linking it back to "Dump" —
+        // this is Apple's orphan split-send. buildKey must still place it in
+        // the same dm:<chat>:<sender> bucket as the "Dump" event.
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid,
+            text: "Dump",
+            messageId: "split-cmd",
+          }),
+          target,
+        });
+
+        // Stay inside the default 500 ms window so the bucket is still open
+        // when the URL-balloon arrives. Real traffic needs `messages.inbound.byChannel.bluebubbles`
+        // bumped to ~2500 ms for the observed ~800-1800 ms Apple split-send
+        // cadence; this unit test keeps the default window and just proves
+        // the key/shouldDebounce logic buckets both webhooks together.
+        await vi.advanceTimersByTimeAsync(300);
+
+        // The URL-balloon's text is not a registered command, so the mock
+        // must return false for that one call.
+        mockHasControlCommand.mockReturnValueOnce(false);
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid,
+            text: "https://www.theverge.com/tech/906873/sofa-app-track-tv-movies-installer",
+            messageId: "split-url",
+            balloonBundleId: "com.apple.messages.URLBalloonProvider",
+          }),
+          target,
+        });
+
+        await vi.advanceTimersByTimeAsync(600);
+
+        expect(processMessage).toHaveBeenCalledTimes(1);
+        expect(processMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            text: "Dump https://www.theverge.com/tech/906873/sofa-app-track-tv-movies-installer",
+            coalescedMessageIds: ["split-cmd", "split-url"],
+          }),
+          target,
+        );
+      } finally {
+        vi.useRealTimers();
+        mockHasControlCommand.mockReturnValue(false);
+      }
+    });
+
+    it("widens the default debounce window when coalesceSameSenderDms is enabled without explicit config", async () => {
+      vi.useFakeTimers();
+      try {
+        const core = createMockRuntime();
+        installTimingAwareInboundDebouncer(core);
+        const processMessage = vi.fn().mockResolvedValue(undefined);
+        const registry = createBlueBubblesDebounceRegistry({ processMessage });
+        const account = createMockAccount({ coalesceSameSenderDms: true });
+        const target = {
+          account,
+          // Intentionally NO messages.inbound.byChannel.bluebubbles —
+          // this test exercises the coalesce-flag default (2500 ms).
+          config: {},
+          runtime: { log: vi.fn(), error: vi.fn() },
+          core,
+          path: "/bluebubbles-webhook",
+        };
+        const debouncer = registry.getOrCreateDebouncer(target);
+
+        const chatGuid = "iMessage;-;+15551234567";
+
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid,
+            text: "first",
+            messageId: "wide-1",
+          }),
+          target,
+        });
+
+        // 1500 ms is well outside the legacy 500 ms default but inside the
+        // 2500 ms coalesce default — without the new default, the first
+        // entry would flush alone before the second enqueue arrives.
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(processMessage).not.toHaveBeenCalled();
+
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid,
+            text: "second",
+            messageId: "wide-2",
+          }),
+          target,
+        });
+
+        await vi.advanceTimersByTimeAsync(3000);
+
+        expect(processMessage).toHaveBeenCalledTimes(1);
+        expect(processMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            text: "first second",
+            coalescedMessageIds: ["wide-1", "wide-2"],
+          }),
+          target,
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the legacy 500 ms default window when coalesceSameSenderDms is off", async () => {
+      vi.useFakeTimers();
+      try {
+        const core = createMockRuntime();
+        installTimingAwareInboundDebouncer(core);
+        const processMessage = vi.fn().mockResolvedValue(undefined);
+        const registry = createBlueBubblesDebounceRegistry({ processMessage });
+        const account = createMockAccount(); // flag off
+        const target = {
+          account,
+          config: {},
+          runtime: { log: vi.fn(), error: vi.fn() },
+          core,
+          path: "/bluebubbles-webhook",
+        };
+        const debouncer = registry.getOrCreateDebouncer(target);
+
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid: "iMessage;-;+15551234567",
+            text: "only",
+            messageId: "legacy-1",
+          }),
+          target,
+        });
+
+        // Legacy behavior: flush within the tight 500 ms window so non-opt-in
+        // users keep their existing responsiveness.
+        await vi.advanceTimersByTimeAsync(600);
+        expect(processMessage).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps control commands instant for group chats even when coalesceSameSenderDms is enabled", async () => {
+      vi.useFakeTimers();
+      try {
+        const core = createMockRuntime();
+        installTimingAwareInboundDebouncer(core);
+        const processMessage = vi.fn().mockResolvedValue(undefined);
+        const registry = createBlueBubblesDebounceRegistry({ processMessage });
+        const account = createMockAccount({ coalesceSameSenderDms: true });
+        const target = {
+          account,
+          // Pin an explicit short debounce window so these tests stay
+          // decoupled from the coalesce-flag default (2500 ms). The
+          // "widens the default debounce window" test intentionally omits
+          // this override to exercise the new default.
+          config: { messages: { inbound: { byChannel: { bluebubbles: 500 } } } },
+          runtime: { log: vi.fn(), error: vi.fn() },
+          core,
+          path: "/bluebubbles-webhook",
+        };
+        const debouncer = registry.getOrCreateDebouncer(target);
+
+        mockHasControlCommand.mockReturnValue(true);
+
+        await debouncer.enqueue({
+          message: createDebounceTestMessage({
+            chatGuid: "iMessage;-;group-xyz",
+            text: "Dump",
+            messageId: "grp-cmd-1",
+            isGroup: true,
+          }),
+          target,
+        });
+
+        // Group-chat command must not wait for a hypothetical bucket-mate;
+        // the per-message debounce key never shares anyway, so instant flush
+        // is the correct behavior.
+        expect(processMessage).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        mockHasControlCommand.mockReturnValue(false);
       }
     });
 

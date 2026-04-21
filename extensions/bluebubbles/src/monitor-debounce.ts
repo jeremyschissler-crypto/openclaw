@@ -47,6 +47,21 @@ export type BlueBubblesDebounceRegistry = {
 const DEFAULT_INBOUND_DEBOUNCE_MS = 500;
 
 /**
+ * Default debounce window when `coalesceSameSenderDms` is enabled.
+ *
+ * The legacy 500 ms default is tuned for BlueBubbles's own text+balloon
+ * pairing, which is typically linked by `associatedMessageGuid` and arrives
+ * within ~100-300 ms. The new split-send case this flag targets has a wider
+ * cadence — live traces show Apple delivers `Dump` and its pasted-URL
+ * balloon ~0.8-2.0 s apart — so 500 ms would flush the text alone before the
+ * balloon webhook ever reaches the debouncer. 2500 ms comfortably covers the
+ * observed range while keeping agent-reply latency acceptable for DMs. Users
+ * who want tighter turnaround can still set `messages.inbound.byChannel.bluebubbles`
+ * explicitly.
+ */
+const DEFAULT_COALESCE_INBOUND_DEBOUNCE_MS = 2500;
+
+/**
  * Bounds on the combined output when multiple inbound events are merged into
  * one agent turn. Guards against amplification from a sender who rapid-fires
  * many small DMs inside the debounce window (concern raised on #69258): the
@@ -161,14 +176,25 @@ function combineDebounceEntries(entries: BlueBubblesDebounceEntry[]): Normalized
 function resolveBlueBubblesDebounceMs(
   config: OpenClawConfig,
   core: BlueBubblesCoreRuntime,
+  accountConfig: { coalesceSameSenderDms?: boolean },
 ): number {
   const inbound = config.messages?.inbound;
-  const hasExplicitDebounce =
-    typeof inbound?.debounceMs === "number" || typeof inbound?.byChannel?.bluebubbles === "number";
-  if (!hasExplicitDebounce) {
-    return DEFAULT_INBOUND_DEBOUNCE_MS;
+  const perChannel = inbound?.byChannel?.bluebubbles;
+  if (typeof perChannel === "number") {
+    return perChannel;
   }
-  return core.channel.debounce.resolveInboundDebounceMs({ cfg: config, channel: "bluebubbles" });
+  const globalDebounce = inbound?.debounceMs;
+  if (typeof globalDebounce === "number") {
+    // Honor the runtime helper for global debounce resolution so shared
+    // channel logic (e.g. per-channel scaling) stays authoritative.
+    return core.channel.debounce.resolveInboundDebounceMs({ cfg: config, channel: "bluebubbles" });
+  }
+  // No explicit debounce: when the opt-in coalesce flag is on, use the wider
+  // default that covers Apple's split-send cadence (~0.8-2.0 s), otherwise
+  // keep the legacy tight default tuned for text+balloon-with-associatedGuid.
+  return accountConfig.coalesceSameSenderDms
+    ? DEFAULT_COALESCE_INBOUND_DEBOUNCE_MS
+    : DEFAULT_INBOUND_DEBOUNCE_MS;
 }
 
 export function createBlueBubblesDebounceRegistry(params: {
@@ -185,7 +211,7 @@ export function createBlueBubblesDebounceRegistry(params: {
 
       const { account, config, runtime, core } = target;
       const baseDebouncer = core.channel.debounce.createInboundDebouncer<BlueBubblesDebounceEntry>({
-        debounceMs: resolveBlueBubblesDebounceMs(config, core),
+        debounceMs: resolveBlueBubblesDebounceMs(config, core, account.config),
         buildKey: (entry) => {
           const msg = entry.message;
           // Prefer stable, shared identifiers to coalesce rapid-fire webhook events for the
@@ -209,16 +235,20 @@ export function createBlueBubblesDebounceRegistry(params: {
           // chat:sender lets the debounce window merge them. DMs only —
           // group chats continue to key per-message to preserve multi-user
           // conversational structure.
+          //
+          // We intentionally do NOT guard on `!balloonBundleId` here: an
+          // orphan URL-balloon (Apple split-send where the balloon event
+          // carries `balloonBundleId` but no `associatedMessageGuid` linking
+          // it back to the text) is exactly the traffic this feature
+          // targets. The legacy text+balloon pairing case is already
+          // captured above by the `balloonBundleId && associatedMessageGuid`
+          // branch, so skipping balloons here would defeat the opt-in for
+          // its primary motivating case.
           const chatKey =
             msg.chatGuid?.trim() ??
             msg.chatIdentifier?.trim() ??
             (msg.chatId ? String(msg.chatId) : "dm");
-          if (
-            account.config.coalesceSameSenderDms &&
-            !msg.isGroup &&
-            !balloonBundleId &&
-            !associatedMessageGuid
-          ) {
+          if (account.config.coalesceSameSenderDms && !msg.isGroup && !associatedMessageGuid) {
             return `bluebubbles:${account.accountId}:dm:${chatKey}:${msg.senderId}`;
           }
 
@@ -235,8 +265,21 @@ export function createBlueBubblesDebounceRegistry(params: {
           if (msg.fromMe) {
             return false;
           }
-          // Skip debouncing for control commands - process immediately
+          // Control commands normally flush immediately so the command feels
+          // instant. Exception: when `coalesceSameSenderDms` is enabled, a DM
+          // control command is frequently the first half of a split-send
+          // (e.g. `Dump` followed by a pasted URL that Apple delivers as a
+          // separate webhook ~700-2000 ms later). Skipping debounce here
+          // would flush the command alone before the URL bucket-mate arrives
+          // — defeating the opt-in feature on exactly its target traffic.
+          // Gate the delay on the same conditions as the buildKey coalesce
+          // branch so group chats, balloon follow-ups, and disabled accounts
+          // keep the instant-flush path.
           if (core.channel.text.hasControlCommand(msg.text, config)) {
+            const associatedMessageGuid = msg.associatedMessageGuid?.trim();
+            if (account.config.coalesceSameSenderDms && !msg.isGroup && !associatedMessageGuid) {
+              return true;
+            }
             return false;
           }
           // Debounce all other messages to coalesce rapid-fire webhook events
