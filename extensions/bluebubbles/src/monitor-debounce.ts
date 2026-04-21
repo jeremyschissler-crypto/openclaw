@@ -179,22 +179,22 @@ function resolveBlueBubblesDebounceMs(
   accountConfig: { coalesceSameSenderDms?: boolean },
 ): number {
   const inbound = config.messages?.inbound;
-  const perChannel = inbound?.byChannel?.bluebubbles;
-  if (typeof perChannel === "number") {
-    return perChannel;
+  const hasExplicitDebounce =
+    typeof inbound?.debounceMs === "number" || typeof inbound?.byChannel?.bluebubbles === "number";
+  if (!hasExplicitDebounce) {
+    // When the opt-in coalesce flag is on, the default must cover Apple's
+    // split-send cadence (~0.8-2.0 s) or the flag becomes a no-op. Other
+    // users keep the legacy tight default tuned for text+balloon pairs
+    // linked via `associatedMessageGuid`.
+    return accountConfig.coalesceSameSenderDms
+      ? DEFAULT_COALESCE_INBOUND_DEBOUNCE_MS
+      : DEFAULT_INBOUND_DEBOUNCE_MS;
   }
-  const globalDebounce = inbound?.debounceMs;
-  if (typeof globalDebounce === "number") {
-    // Honor the runtime helper for global debounce resolution so shared
-    // channel logic (e.g. per-channel scaling) stays authoritative.
-    return core.channel.debounce.resolveInboundDebounceMs({ cfg: config, channel: "bluebubbles" });
-  }
-  // No explicit debounce: when the opt-in coalesce flag is on, use the wider
-  // default that covers Apple's split-send cadence (~0.8-2.0 s), otherwise
-  // keep the legacy tight default tuned for text+balloon-with-associatedGuid.
-  return accountConfig.coalesceSameSenderDms
-    ? DEFAULT_COALESCE_INBOUND_DEBOUNCE_MS
-    : DEFAULT_INBOUND_DEBOUNCE_MS;
+  // Explicit config path: delegate to the shared runtime helper so per-
+  // channel scaling, clamps, or other future logic in
+  // `src/auto-reply/inbound-debounce.ts` stay authoritative for every
+  // channel uniformly.
+  return core.channel.debounce.resolveInboundDebounceMs({ cfg: config, channel: "bluebubbles" });
 }
 
 export function createBlueBubblesDebounceRegistry(params: {
