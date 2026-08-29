@@ -1,0 +1,34 @@
+{
+  "_comment": [
+    "SCHEMA EXAMPLE ONLY. The rule_ids below are illustrative placeholders and are",
+    "NOT claimed to be the 19 rules in icm-policy-gate.py -- that file was not",
+    "reachable from the session that wrote this, and inventing its rule ids would be",
+    "the exact 'relay is not verification' failure CRYSTALLIZATION_20260829.md §2",
+    "documents. Generate the real table with:",
+    "    python3 -c \"import restorability,json,sys; print(json.dumps(restorability.build_stub_table(sys.stdin.read().split()), indent=2))\" < rule_ids.txt",
+    "then classify each row and check it with validate_table()."
+  ],
+  "rules": [
+    {
+      "rule_id": "EXAMPLE-git-tracked-rule",
+      "protected_asset": "src/**.py (git-tracked)",
+      "restorability_class": "git-tracked",
+      "recovery_cost_usd": null,
+      "notes": "Restore = git checkout. Ceiling is the class default."
+    },
+    {
+      "rule_id": "EXAMPLE-irreplaceable-rule",
+      "protected_asset": "corpus/conversations/",
+      "restorability_class": "irreplaceable",
+      "recovery_cost_usd": null,
+      "notes": "v_bar_i = inf. DISSOLVE is never licensed by cost calculus for this rule."
+    },
+    {
+      "rule_id": "EXAMPLE-regenerable-rule",
+      "protected_asset": "_index/ embeddings",
+      "restorability_class": "regenerable",
+      "recovery_cost_usd": 40.0,
+      "notes": "Re-run the embed pass; explicit cost overrides the class default."
+    }
+  ]
+}
